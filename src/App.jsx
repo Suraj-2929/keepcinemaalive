@@ -62,7 +62,7 @@ const db = getFirestore(app);
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const HEARTBEAT_INTERVAL_MS = 8000;
 const STALE_PEER_THRESHOLD_MS = 32000;
-const ICE_WATCHDOG_TIMEOUT_MS = 12000;
+const ICE_WATCHDOG_TIMEOUT_MS = 15000;
 
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -82,6 +82,10 @@ function normalizeRoomCode(input) {
   return input.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6);
 }
 
+function createSessionId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function preferH264(transceiver) {
   if (!transceiver || typeof RTCRtpSender.getCapabilities !== 'function') return;
   try {
@@ -93,7 +97,7 @@ function preferH264(transceiver) {
       transceiver.setCodecPreferences([...h264, ...others]);
     }
   } catch (err) {
-    console.warn('H.264 codec preference skipped:', err);
+    console.warn('H.264 preference skipped:', err);
   }
 }
 
@@ -111,7 +115,7 @@ function enhanceOpusSdp(sdp) {
 export default function App() {
   // Auth & Lobby State
   const [user, setUser] = useState(null);
-  const [view, setView] = useState('lobby'); // 'lobby' | 'call'
+  const [view, setView] = useState('lobby');
   const [roomCode, setRoomCode] = useState('');
   const [joinInput, setJoinInput] = useState('');
   const [lobbyError, setLobbyError] = useState('');
@@ -172,9 +176,7 @@ export default function App() {
   const statsTimerRef = useRef(null);
   const pendingIceRef = useRef([]);
   const signalQueueRef = useRef(Promise.resolve());
-  const makingOfferRef = useRef(false);
-  const ignoreOfferRef = useRef(false);
-  const isPoliteRef = useRef(false);
+  const activeSessionIdRef = useRef(null);
   const myUidRef = useRef(null);
   const peerUidRef = useRef(null);
   const roomCodeRef = useRef('');
@@ -228,44 +230,56 @@ export default function App() {
   }, []);
 
   // ============================================================
-  // MEDIA ELEMENT BINDING (KEEPS VIDEOS STABLE ACROSS LAYOUTS)
+  // MEDIA ELEMENT BINDING
   // ============================================================
   const safePlay = useCallback((el, isAudio = false) => {
     if (!el) return;
-    el.play().catch((err) => {
-      if (isAudio && err?.name === 'NotAllowedError') {
-        setAudioBlocked(true);
-      }
-    });
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
+        if (isAudio && err?.name === 'NotAllowedError') {
+          setAudioBlocked(true);
+        }
+      });
+    }
   }, []);
 
   const attachAllMediaElements = useCallback(() => {
     const remotes = getRemoteStreams();
 
     if (localCamVideoRef.current) {
-      localCamVideoRef.current.srcObject = localStreamsRef.current.cam || null;
-      if (localStreamsRef.current.cam) safePlay(localCamVideoRef.current);
+      const target = localStreamsRef.current.cam || null;
+      if (localCamVideoRef.current.srcObject !== target) {
+        localCamVideoRef.current.srcObject = target;
+      }
+      if (target) safePlay(localCamVideoRef.current);
     }
 
     if (remoteCamVideoRef.current) {
       if (remoteCamVideoRef.current.srcObject !== remotes.cam) {
         remoteCamVideoRef.current.srcObject = remotes.cam;
       }
-      safePlay(remoteCamVideoRef.current);
+      if (remotes.cam.getTracks().length > 0) {
+        safePlay(remoteCamVideoRef.current);
+      }
     }
 
     if (remoteMicAudioRef.current) {
       if (remoteMicAudioRef.current.srcObject !== remotes.mic) {
         remoteMicAudioRef.current.srcObject = remotes.mic;
       }
-      safePlay(remoteMicAudioRef.current, true);
+      if (remotes.mic.getTracks().length > 0) {
+        safePlay(remoteMicAudioRef.current, true);
+      }
     }
 
     if (screenAudioRef.current) {
       if (screenAudioRef.current.srcObject !== remotes.screenAudio) {
         screenAudioRef.current.srcObject = remotes.screenAudio;
       }
-      safePlay(screenAudioRef.current, true);
+      if (remotes.screenAudio.getTracks().length > 0) {
+        safePlay(screenAudioRef.current, true);
+      }
     }
   }, [getRemoteStreams, safePlay]);
 
@@ -281,12 +295,16 @@ export default function App() {
     const remotes = getRemoteStreams();
 
     if (isSharingScreen && localStreamsRef.current.screen) {
-      el.srcObject = localStreamsRef.current.screen;
+      if (el.srcObject !== localStreamsRef.current.screen) {
+        el.srcObject = localStreamsRef.current.screen;
+      }
       el.muted = true;
       safePlay(el);
     } else if (remoteSharingScreen) {
-      el.srcObject = remotes.screenVideo;
-      el.muted = true; // Audio routed via dedicated screenAudioRef for volume control
+      if (el.srcObject !== remotes.screenVideo) {
+        el.srcObject = remotes.screenVideo;
+      }
+      el.muted = true;
       safePlay(el);
     } else {
       el.srcObject = null;
@@ -307,7 +325,7 @@ export default function App() {
   };
 
   // ============================================================
-  // BITRATE OPTIMIZATION (SMOOTH MOVIES, ZERO LAG)
+  // BITRATE TUNING & LOCAL TRACK SYNC
   // ============================================================
   const tuneBitrates = useCallback(async (sharing) => {
     const { cam, screenVideo } = transceiversRef.current;
@@ -330,6 +348,19 @@ export default function App() {
     }
   }, []);
 
+  const attachLocalTracksToSenders = useCallback(async () => {
+    const { mic, cam, screenVideo, screenAudio } = transceiversRef.current;
+    const micTrack = localStreamsRef.current.mic?.getAudioTracks()[0] || null;
+    const camTrack = localStreamsRef.current.cam?.getVideoTracks()[0] || null;
+    const screenVTrack = localStreamsRef.current.screen?.getVideoTracks()[0] || null;
+    const screenATrack = localStreamsRef.current.screen?.getAudioTracks()[0] || null;
+
+    if (mic?.sender) await mic.sender.replaceTrack(micTrack).catch((err) => console.warn(err));
+    if (cam?.sender) await cam.sender.replaceTrack(camTrack).catch((err) => console.warn(err));
+    if (screenVideo?.sender) await screenVideo.sender.replaceTrack(screenVTrack).catch((err) => console.warn(err));
+    if (screenAudio?.sender) await screenAudio.sender.replaceTrack(screenATrack).catch((err) => console.warn(err));
+  }, []);
+
   // ============================================================
   // FIRESTORE SIGNALING HELPERS
   // ============================================================
@@ -343,6 +374,15 @@ export default function App() {
       });
     } catch (err) {
       console.error('Signal send error:', err);
+    }
+  }, []);
+
+  const clearOldSignals = useCallback(async (code) => {
+    try {
+      const oldSigs = await getDocs(collection(db, 'rooms', code, 'signals'));
+      await Promise.all(oldSigs.docs.map((d) => deleteDoc(d.ref).catch((err) => console.warn(err))));
+    } catch (err) {
+      console.warn('Clear signals skipped:', err);
     }
   }, []);
 
@@ -363,12 +403,36 @@ export default function App() {
   }, []);
 
   // ============================================================
-  // RESOURCE TEARDOWN & LEAVE ROOM
+  // CLOSE ONLY PEER CONNECTION (KEEPS LOCAL CAM/MIC ALIVE)
   // ============================================================
-  const releaseMediaAndConnection = useCallback(() => {
-    if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
+  const closePeerConnection = useCallback(() => {
     if (watchdogTimerRef.current) clearTimeout(watchdogTimerRef.current);
     if (statsTimerRef.current) clearInterval(statsTimerRef.current);
+
+    if (pcRef.current) {
+      pcRef.current.onicecandidate = null;
+      pcRef.current.ontrack = null;
+      pcRef.current.onconnectionstatechange = null;
+      pcRef.current.close();
+      pcRef.current = null;
+    }
+
+    if (remoteStreamsRef.current) {
+      Object.values(remoteStreamsRef.current).forEach((ms) => {
+        ms.getTracks().forEach((t) => ms.removeTrack(t));
+      });
+    }
+
+    transceiversRef.current = { mic: null, cam: null, screenVideo: null, screenAudio: null };
+    pendingIceRef.current = [];
+  }, []);
+
+  // ============================================================
+  // FULL TEARDOWN ON LEAVE / UNMOUNT
+  // ============================================================
+  const releaseAllResources = useCallback(() => {
+    if (heartbeatTimerRef.current) clearInterval(heartbeatTimerRef.current);
+    closePeerConnection();
 
     unsubscribesRef.current.forEach((fn) => {
       try {
@@ -389,33 +453,15 @@ export default function App() {
       }
     });
 
-    if (remoteStreamsRef.current) {
-      Object.values(remoteStreamsRef.current).forEach((ms) => {
-        ms.getTracks().forEach((t) => ms.removeTrack(t));
-      });
-    }
-
-    if (pcRef.current) {
-      pcRef.current.onicecandidate = null;
-      pcRef.current.ontrack = null;
-      pcRef.current.onnegotiationneeded = null;
-      pcRef.current.onconnectionstatechange = null;
-      pcRef.current.close();
-      pcRef.current = null;
-    }
-
-    transceiversRef.current = { mic: null, cam: null, screenVideo: null, screenAudio: null };
-    pendingIceRef.current = [];
-    makingOfferRef.current = false;
-    ignoreOfferRef.current = false;
+    activeSessionIdRef.current = null;
     peerUidRef.current = null;
-  }, []);
+  }, [closePeerConnection]);
 
   const handleLeaveRoom = useCallback(async () => {
     const code = roomCodeRef.current;
     const myRole = roleRef.current;
 
-    releaseMediaAndConnection();
+    releaseAllResources();
 
     if (code && myRole) {
       try {
@@ -442,7 +488,7 @@ export default function App() {
     setMediaNotice('');
     setAudioBlocked(false);
     setView('lobby');
-  }, [releaseMediaAndConnection]);
+  }, [releaseAllResources]);
 
   useEffect(() => {
     const onBeforeUnload = () => {
@@ -457,99 +503,80 @@ export default function App() {
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
-      releaseMediaAndConnection();
+      releaseAllResources();
     };
-  }, [releaseMediaAndConnection]);
+  }, [releaseAllResources]);
 
   // ============================================================
-  // FIXED 4-TRANSCEIVER WEBRTC ENGINE
+  // CREATE PEER CONNECTION (HOST = OFFERER, GUEST = ANSWERER)
   // ============================================================
-  const initPeerConnection = useCallback(
-    (code, polite) => {
-      if (pcRef.current) {
-        pcRef.current.onicecandidate = null;
-        pcRef.current.ontrack = null;
-        pcRef.current.onnegotiationneeded = null;
-        pcRef.current.onconnectionstatechange = null;
-        pcRef.current.close();
-        pcRef.current = null;
-      }
+  const createPeerConnection = useCallback(
+    (code, myRole, sessionId) => {
+      closePeerConnection();
+      activeSessionIdRef.current = sessionId;
 
       const remotes = getRemoteStreams();
-      Object.values(remotes).forEach((ms) => {
-        ms.getTracks().forEach((t) => ms.removeTrack(t));
-      });
-
-      pendingIceRef.current = [];
-      makingOfferRef.current = false;
-      ignoreOfferRef.current = false;
-      isPoliteRef.current = polite;
-
       const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
       pcRef.current = pc;
 
-      // Fixed 4-slot order: 0:mic, 1:cam, 2:screenVideo, 3:screenAudio
-      const micT = pc.addTransceiver('audio', { direction: 'sendrecv' });
-      const camT = pc.addTransceiver('video', { direction: 'sendrecv' });
-      const screenVideoT = pc.addTransceiver('video', { direction: 'sendrecv' });
-      const screenAudioT = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      // ONLY Host calls addTransceiver. Guest receives the exact same 4 slots via setRemoteDescription(offer).
+      if (myRole === 'host') {
+        const micT = pc.addTransceiver('audio', { direction: 'sendrecv' });
+        const camT = pc.addTransceiver('video', { direction: 'sendrecv' });
+        const screenVideoT = pc.addTransceiver('video', { direction: 'sendrecv' });
+        const screenAudioT = pc.addTransceiver('audio', { direction: 'sendrecv' });
 
-      preferH264(camT);
-      preferH264(screenVideoT);
+        preferH264(camT);
+        preferH264(screenVideoT);
 
-      transceiversRef.current = {
-        mic: micT,
-        cam: camT,
-        screenVideo: screenVideoT,
-        screenAudio: screenAudioT,
-      };
+        transceiversRef.current = {
+          mic: micT,
+          cam: camT,
+          screenVideo: screenVideoT,
+          screenAudio: screenAudioT,
+        };
+      }
 
+      // Route incoming remote tracks strictly by transceiver slot index (0:mic, 1:cam, 2:screenVideo, 3:screenAudio)
       pc.ontrack = (event) => {
         const { track, transceiver } = event;
         if (!transceiver) return;
-        const mid = transceiver.mid;
+        const idx = pc.getTransceivers().indexOf(transceiver);
 
         let targetStream = null;
-        if (mid === micT.mid) targetStream = remotes.mic;
-        else if (mid === camT.mid) targetStream = remotes.cam;
-        else if (mid === screenVideoT.mid) targetStream = remotes.screenVideo;
-        else if (mid === screenAudioT.mid) targetStream = remotes.screenAudio;
+        if (idx === 0) targetStream = remotes.mic;
+        else if (idx === 1) targetStream = remotes.cam;
+        else if (idx === 2) targetStream = remotes.screenVideo;
+        else if (idx === 3) targetStream = remotes.screenAudio;
 
         if (targetStream) {
           targetStream.getTracks().forEach((t) => targetStream.removeTrack(t));
           targetStream.addTrack(track);
+          track.onunmute = () => {
+            attachAllMediaElements();
+          };
           attachAllMediaElements();
         }
       };
 
       pc.onicecandidate = ({ candidate }) => {
-        if (candidate) {
-          sendSignal(code, { type: 'ice', candidate: candidate.toJSON() });
-        }
-      };
-
-      pc.onnegotiationneeded = async () => {
-        try {
-          makingOfferRef.current = true;
-          await pc.setLocalDescription();
-          const sdp = enhanceOpusSdp(pc.localDescription.sdp);
-          await sendSignal(code, {
-            type: 'sdp',
-            description: { type: pc.localDescription.type, sdp },
+        if (candidate && activeSessionIdRef.current === sessionId) {
+          sendSignal(code, {
+            type: 'ice',
+            sessionId,
+            candidate: candidate.toJSON(),
           });
-        } catch (err) {
-          console.error('Negotiation error:', err);
-        } finally {
-          makingOfferRef.current = false;
         }
       };
 
       pc.onconnectionstatechange = () => {
+        if (pcRef.current !== pc) return;
         const st = pc.connectionState;
         if (st === 'connected') {
           if (watchdogTimerRef.current) clearTimeout(watchdogTimerRef.current);
           setConnStatus('connected');
           setStatusMessage('Connected');
+          attachAllMediaElements();
         } else if (st === 'connecting') {
           setConnStatus('connecting');
           setStatusMessage('Connecting...');
@@ -562,38 +589,19 @@ export default function App() {
         }
       };
 
-      if (watchdogTimerRef.current) clearTimeout(watchdogTimerRef.current);
       watchdogTimerRef.current = setTimeout(() => {
-        if (pcRef.current && pcRef.current.connectionState !== 'connected' && peerUidRef.current) {
+        if (pcRef.current === pc && pc.connectionState !== 'connected' && peerUidRef.current) {
           setConnStatus('reconnecting');
-          setStatusMessage('Connection slow — try retry');
+          setStatusMessage('Connection slow — click retry');
         }
       }, ICE_WATCHDOG_TIMEOUT_MS);
 
-      // Re-attach existing local tracks if reconnecting
-      if (localStreamsRef.current.mic) {
-        const t = localStreamsRef.current.mic.getAudioTracks()[0];
-        if (t) micT.sender.replaceTrack(t).catch((err) => console.warn(err));
-      }
-      if (localStreamsRef.current.cam) {
-        const t = localStreamsRef.current.cam.getVideoTracks()[0];
-        if (t) camT.sender.replaceTrack(t).catch((err) => console.warn(err));
-      }
-      if (localStreamsRef.current.screen) {
-        const vt = localStreamsRef.current.screen.getVideoTracks()[0];
-        const at = localStreamsRef.current.screen.getAudioTracks()[0];
-        if (vt) screenVideoT.sender.replaceTrack(vt).catch((err) => console.warn(err));
-        if (at) screenAudioT.sender.replaceTrack(at).catch((err) => console.warn(err));
-      }
-
-      // Live stats monitor
-      if (statsTimerRef.current) clearInterval(statsTimerRef.current);
       let lastBytes = 0;
       let lastTime = Date.now();
       statsTimerRef.current = setInterval(async () => {
-        if (!pcRef.current || pcRef.current.connectionState !== 'connected') return;
+        if (pcRef.current !== pc || pc.connectionState !== 'connected') return;
         try {
-          const report = await pcRef.current.getStats();
+          const report = await pc.getStats();
           let res = '-';
           let fps = 0;
           let bytes = 0;
@@ -621,11 +629,42 @@ export default function App() {
 
       return pc;
     },
-    [getRemoteStreams, attachAllMediaElements, sendSignal]
+    [closePeerConnection, getRemoteStreams, attachAllMediaElements, sendSignal]
   );
 
   // ============================================================
-  // ROOM SUBSCRIPTION & PERFECT NEGOTIATION
+  // HOST OFFER TRIGGER
+  // ============================================================
+  const startHostOffer = useCallback(
+    async (code) => {
+      const sessionId = createSessionId();
+      setConnStatus('connecting');
+      setStatusMessage('Connecting...');
+
+      await clearOldSignals(code);
+      const pc = createPeerConnection(code, 'host', sessionId);
+      await attachLocalTracksToSenders();
+
+      try {
+        const offer = await pc.createOffer();
+        const enhancedSdp = enhanceOpusSdp(offer.sdp);
+        await pc.setLocalDescription({ type: 'offer', sdp: enhancedSdp });
+        await sendSignal(code, {
+          type: 'offer',
+          sessionId,
+          description: { type: 'offer', sdp: enhancedSdp },
+        });
+      } catch (err) {
+        console.error('Host offer error:', err);
+        setConnStatus('failed');
+        setStatusMessage('Failed to start call — click retry');
+      }
+    },
+    [clearOldSignals, createPeerConnection, attachLocalTracksToSenders, sendSignal]
+  );
+
+  // ============================================================
+  // ROOM SUBSCRIPTION & SIGNAL HANDLING
   // ============================================================
   const startRoomSession = useCallback(
     async (code, myRole) => {
@@ -637,19 +676,6 @@ export default function App() {
       const otherRole = myRole === 'host' ? 'guest' : 'host';
       const roomRef = doc(db, 'rooms', code);
 
-      if (myRole === 'host') {
-        try {
-          const oldSigs = await getDocs(collection(db, 'rooms', code, 'signals'));
-          oldSigs.forEach((d) => {
-            deleteDoc(d.ref).catch((err) => console.warn(err));
-          });
-        } catch (err) {
-          console.warn('Signal cleanup skipped:', err);
-        }
-      }
-
-      initPeerConnection(code, myRole === 'guest');
-
       const unsubRoom = onSnapshot(roomRef, (snap) => {
         if (!snap.exists()) {
           setStatusMessage('Room no longer exists');
@@ -659,15 +685,19 @@ export default function App() {
         const other = data?.participants?.[otherRole];
 
         if (other && other.uid) {
-          if (peerUidRef.current && peerUidRef.current !== other.uid) {
-            // A different user joined after the previous one left
-            initPeerConnection(code, myRole === 'guest');
-          }
+          const isNewPeer = peerUidRef.current !== other.uid;
           peerUidRef.current = other.uid;
           setPeerPresent(true);
           setRemoteCamEnabled(Boolean(other.camOn));
           setRemoteMicEnabled(Boolean(other.micOn));
           setRemoteSharingScreen(Boolean(other.screenOn));
+
+          if (isNewPeer && myRole === 'host') {
+            startHostOffer(code);
+          } else if (isNewPeer && myRole === 'guest') {
+            setConnStatus('connecting');
+            setStatusMessage('Connecting...');
+          }
         } else {
           const hadPeer = Boolean(peerUidRef.current);
           peerUidRef.current = null;
@@ -678,7 +708,8 @@ export default function App() {
           setConnStatus('waiting');
           setStatusMessage('Waiting for the other person');
           if (hadPeer) {
-            initPeerConnection(code, myRole === 'guest');
+            activeSessionIdRef.current = null;
+            closePeerConnection();
           }
         }
       });
@@ -691,36 +722,62 @@ export default function App() {
           if (sig.sender === myUidRef.current) return;
 
           signalQueueRef.current = signalQueueRef.current.then(async () => {
-            const pc = pcRef.current;
-            if (!pc) return;
             try {
-              if (sig.type === 'sdp' && sig.description) {
-                const desc = sig.description;
-                const offerCollision =
-                  desc.type === 'offer' && (makingOfferRef.current || pc.signalingState !== 'stable');
-                ignoreOfferRef.current = !isPoliteRef.current && offerCollision;
-                if (ignoreOfferRef.current) return;
+              if (sig.type === 'reconnect-request' && myRole === 'host') {
+                await startHostOffer(code);
+              } else if (sig.type === 'offer' && myRole === 'guest' && sig.description) {
+                setConnStatus('connecting');
+                setStatusMessage('Connecting...');
 
-                await pc.setRemoteDescription(desc);
+                const pc = createPeerConnection(code, 'guest', sig.sessionId);
+                await pc.setRemoteDescription(sig.description);
+
+                // Bind to the 4 transceivers created from Host's offer and switch them to sendrecv
+                const ts = pc.getTransceivers();
+                ts.forEach((t) => {
+                  t.direction = 'sendrecv';
+                });
+                transceiversRef.current = {
+                  mic: ts[0] || null,
+                  cam: ts[1] || null,
+                  screenVideo: ts[2] || null,
+                  screenAudio: ts[3] || null,
+                };
+
+                await attachLocalTracksToSenders();
 
                 while (pendingIceRef.current.length > 0) {
                   const queued = pendingIceRef.current.shift();
                   await pc.addIceCandidate(queued).catch((err) => console.warn('ICE add error:', err));
                 }
 
-                if (desc.type === 'offer') {
-                  await pc.setLocalDescription();
-                  const sdp = enhanceOpusSdp(pc.localDescription.sdp);
-                  await sendSignal(code, {
-                    type: 'sdp',
-                    description: { type: pc.localDescription.type, sdp },
-                  });
+                const answer = await pc.createAnswer();
+                const enhancedSdp = enhanceOpusSdp(answer.sdp);
+                await pc.setLocalDescription({ type: 'answer', sdp: enhancedSdp });
+                await sendSignal(code, {
+                  type: 'answer',
+                  sessionId: sig.sessionId,
+                  description: { type: 'answer', sdp: enhancedSdp },
+                });
+                attachAllMediaElements();
+              } else if (sig.type === 'answer' && myRole === 'host' && sig.description) {
+                const pc = pcRef.current;
+                if (!pc || sig.sessionId !== activeSessionIdRef.current) return;
+                if (pc.signalingState !== 'have-local-offer') return;
+
+                await pc.setRemoteDescription(sig.description);
+                while (pendingIceRef.current.length > 0) {
+                  const queued = pendingIceRef.current.shift();
+                  await pc.addIceCandidate(queued).catch((err) => console.warn('ICE add error:', err));
                 }
+                attachAllMediaElements();
               } else if (sig.type === 'ice' && sig.candidate) {
+                const pc = pcRef.current;
                 const candidate = new RTCIceCandidate(sig.candidate);
-                if (pc.remoteDescription?.type) {
+
+                if (pc && sig.sessionId === activeSessionIdRef.current && pc.remoteDescription?.type) {
                   await pc.addIceCandidate(candidate).catch((err) => console.warn('ICE add error:', err));
-                } else {
+                } else if (!activeSessionIdRef.current || sig.sessionId === activeSessionIdRef.current) {
                   pendingIceRef.current.push(candidate);
                 }
               }
@@ -741,11 +798,18 @@ export default function App() {
         }).catch((err) => console.warn('Heartbeat skipped:', err));
       }, HEARTBEAT_INTERVAL_MS);
     },
-    [initPeerConnection, sendSignal]
+    [
+      startHostOffer,
+      closePeerConnection,
+      createPeerConnection,
+      attachLocalTracksToSenders,
+      sendSignal,
+      attachAllMediaElements,
+    ]
   );
 
   // ============================================================
-  // CREATE & JOIN ROOM (ATOMIC 2-PERSON CAP)
+  // CREATE & JOIN ROOM
   // ============================================================
   const handleCreateRoom = async () => {
     if (!user) {
@@ -845,14 +909,13 @@ export default function App() {
   const toggleCamera = async () => {
     setMediaNotice('');
     const { cam } = transceiversRef.current;
-    if (!cam) return;
 
     if (camEnabled) {
       if (localStreamsRef.current.cam) {
         localStreamsRef.current.cam.getTracks().forEach((t) => t.stop());
         localStreamsRef.current.cam = null;
       }
-      await cam.sender.replaceTrack(null).catch((err) => console.warn(err));
+      if (cam?.sender) await cam.sender.replaceTrack(null).catch((err) => console.warn(err));
       if (localCamVideoRef.current) localCamVideoRef.current.srcObject = null;
       setCamEnabled(false);
       await updateMyMediaState({ camOn: false });
@@ -865,7 +928,9 @@ export default function App() {
         const track = stream.getVideoTracks()[0];
         track.contentHint = 'detail';
         localStreamsRef.current.cam = stream;
-        await cam.sender.replaceTrack(track);
+        if (cam?.sender) {
+          await cam.sender.replaceTrack(track);
+        }
         if (localCamVideoRef.current) {
           localCamVideoRef.current.srcObject = stream;
           safePlay(localCamVideoRef.current);
@@ -875,7 +940,7 @@ export default function App() {
         await updateMyMediaState({ camOn: true });
       } catch (err) {
         console.warn('Camera error:', err);
-        setMediaNotice('Camera unavailable or permission denied.');
+        setMediaNotice('Camera unavailable or permission denied. Check Chrome site permissions and close other apps using your webcam.');
       }
     }
   };
@@ -883,14 +948,13 @@ export default function App() {
   const toggleMic = async () => {
     setMediaNotice('');
     const { mic } = transceiversRef.current;
-    if (!mic) return;
 
     if (micEnabled) {
       if (localStreamsRef.current.mic) {
         localStreamsRef.current.mic.getTracks().forEach((t) => t.stop());
         localStreamsRef.current.mic = null;
       }
-      await mic.sender.replaceTrack(null).catch((err) => console.warn(err));
+      if (mic?.sender) await mic.sender.replaceTrack(null).catch((err) => console.warn(err));
       setMicEnabled(false);
       await updateMyMediaState({ micOn: false });
     } else {
@@ -901,7 +965,9 @@ export default function App() {
         });
         const track = stream.getAudioTracks()[0];
         localStreamsRef.current.mic = stream;
-        await mic.sender.replaceTrack(track);
+        if (mic?.sender) {
+          await mic.sender.replaceTrack(track);
+        }
         setMicEnabled(true);
         await updateMyMediaState({ micOn: true });
       } catch (err) {
@@ -920,8 +986,8 @@ export default function App() {
       });
       localStreamsRef.current.screen = null;
     }
-    if (screenVideo) await screenVideo.sender.replaceTrack(null).catch((err) => console.warn(err));
-    if (screenAudio) await screenAudio.sender.replaceTrack(null).catch((err) => console.warn(err));
+    if (screenVideo?.sender) await screenVideo.sender.replaceTrack(null).catch((err) => console.warn(err));
+    if (screenAudio?.sender) await screenAudio.sender.replaceTrack(null).catch((err) => console.warn(err));
     setIsSharingScreen(false);
     await tuneBitrates(false);
     await updateMyMediaState({ screenOn: false });
@@ -962,8 +1028,8 @@ export default function App() {
 
       localStreamsRef.current.screen = stream;
       const { screenVideo, screenAudio } = transceiversRef.current;
-      if (screenVideo && videoTrack) await screenVideo.sender.replaceTrack(videoTrack);
-      if (screenAudio) await screenAudio.sender.replaceTrack(audioTrack || null);
+      if (screenVideo?.sender && videoTrack) await screenVideo.sender.replaceTrack(videoTrack);
+      if (screenAudio?.sender) await screenAudio.sender.replaceTrack(audioTrack || null);
 
       setIsSharingScreen(true);
       await tuneBitrates(true);
@@ -980,10 +1046,16 @@ export default function App() {
   };
 
   const handleReconnect = () => {
-    if (!roomCodeRef.current || !roleRef.current) return;
+    const code = roomCodeRef.current;
+    const myRole = roleRef.current;
+    if (!code || !myRole) return;
     setConnStatus('connecting');
     setStatusMessage('Reconnecting...');
-    initPeerConnection(roomCodeRef.current, roleRef.current === 'guest');
+    if (myRole === 'host') {
+      startHostOffer(code);
+    } else {
+      sendSignal(code, { type: 'reconnect-request' });
+    }
   };
 
   const copyCode = async () => {
@@ -1379,7 +1451,7 @@ export default function App() {
           }`}
         >
           {camEnabled ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
-          <span className="hidden sm:inline">{camEnabled ? 'Camera On' : 'Camera Off'}</span>
+          <span className="hidden sm:inline">{camEnabled ? 'Camera On' : 'Turn Camera On'}</span>
         </button>
 
         <button
